@@ -6,7 +6,6 @@ use chacha20poly1305::{
     Key, XChaCha20Poly1305, XNonce,
 };
 use hkdf::Hkdf;
-use rand_core::OsRng;
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -19,7 +18,7 @@ const NONCE_LEN: usize = 24;
 pub const KEY_LEN: usize = 32;
 
 pub fn generate_device_keypair() -> ([u8; KEY_LEN], [u8; PUBLIC_KEY_LEN]) {
-    let private = StaticSecret::random_from_rng(OsRng);
+    let private = StaticSecret::random();
     let public = PublicKey::from(&private);
     (private.to_bytes(), public.to_bytes())
 }
@@ -145,7 +144,7 @@ pub fn seal_account_key(
     account_key: &[u8; KEY_LEN],
     recipient_public: &[u8; PUBLIC_KEY_LEN],
 ) -> Result<Vec<u8>> {
-    let ephemeral_private = StaticSecret::random_from_rng(OsRng);
+    let ephemeral_private = StaticSecret::random();
     let ephemeral_public = PublicKey::from(&ephemeral_private).to_bytes();
     let shared = ephemeral_private
         .diffie_hellman(&PublicKey::from(*recipient_public))
