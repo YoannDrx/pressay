@@ -12,7 +12,11 @@ const MAX_MODE_STEPS: usize = 8;
 const MAX_DICTIONARY_ENTRIES: usize = 5_000;
 const MAX_PORTABLE_MODES: usize = 1_000;
 const MAX_PORTABLE_PROFILES: usize = 1_000;
-const BUILTIN_MODE_IDS: [&str; 12] = [
+/// Built-in mode of the "Dictate and translate" shortcut. Its target
+/// language comes from `translation_target_language` at dictation time.
+pub const TRANSLATE_TO_MODE_ID: &str = "translate_to";
+
+const BUILTIN_MODE_IDS: [&str; 13] = [
     "faithful",
     "clean",
     "message",
@@ -25,6 +29,7 @@ const BUILTIN_MODE_IDS: [&str; 12] = [
     "translation",
     "summary",
     "tasks",
+    TRANSLATE_TO_MODE_ID,
 ];
 const ALLOWED_VARIABLES: [&str; 4] = ["transcript", "selected", "app_name", "custom_words"];
 const CORRECTION_SESSION_TTL_MS: u64 = 2 * 60 * 1_000;
@@ -580,6 +585,41 @@ pub fn render_mode_instruction(instruction: &str, variables: &ModeVariables<'_>)
         .replace("${custom_words}", &variables.custom_words.join(", "))
 }
 
+/// The language rule appended to every remote mode instruction. Built-in
+/// instructions are written in English, and without this a model often
+/// answers in English to a French dictation.
+///
+/// A mode with a target `language` writes in that language; the built-in
+/// translation mode carries its own rule; every other mode keeps the language
+/// of the dictation.
+pub fn mode_language_rule(mode: &PressayMode) -> Option<String> {
+    if let Some(target) = mode
+        .language
+        .as_deref()
+        .map(str::trim)
+        .filter(|language| !language.is_empty() && *language != "auto")
+    {
+        return Some(format!(
+            "Write the result in the language whose code is \"{target}\"."
+        ));
+    }
+    if mode.id == "translation" {
+        return None;
+    }
+    Some(
+        "Write the result in the same language as the dictated text. Never translate it."
+            .to_string(),
+    )
+}
+
+/// `instruction` followed by the mode's language rule, if it has one.
+pub fn with_mode_language_rule(instruction: &str, mode: &PressayMode) -> String {
+    match mode_language_rule(mode) {
+        Some(rule) => format!("{}\n\n{}", instruction.trim_end(), rule),
+        None => instruction.to_string(),
+    }
+}
+
 pub fn mode_uses_variable(mode: &PressayMode, variable: &str) -> bool {
     let token = format!("${{{variable}}}");
     mode.steps.iter().any(|step| {
@@ -723,7 +763,66 @@ pub fn builtin_modes() -> Vec<PressayMode> {
             "actionnable",
             "liste",
         ),
+        PressayMode {
+            id: TRANSLATE_TO_MODE_ID.to_string(),
+            name: "Dicter et traduire".to_string(),
+            description: "Traduit la dictée dans la langue choisie pour le raccourci de traduction."
+                .to_string(),
+            route: ProcessingRoute::Byok,
+            steps: vec![
+                step("normalize", ModeStepKind::Normalize, None),
+                step("dictionary", ModeStepKind::Dictionary, None),
+                step(
+                    "transform",
+                    ModeStepKind::Transform,
+                    Some("Translate ${transcript} into the target language. Preserve meaning, names, numbers, formatting and tone. If it is already in the target language, return it unchanged. Return only the translation."),
+                ),
+            ],
+            tone: Some("fidèle".to_string()),
+            length: Some("identique".to_string()),
+            language: None,
+            is_builtin: true,
+        },
     ]
+}
+
+/// The built-in translate mode with its target language set, or `mode`
+/// unchanged. Built-in definitions are immutable, so the target lives in
+/// settings and is applied per dictation.
+pub fn with_translation_target(mut mode: PressayMode, target_language: &str) -> PressayMode {
+    if mode.id == TRANSLATE_TO_MODE_ID {
+        let target = target_language.trim();
+        mode.language = Some(if target.is_empty() { "en" } else { target }.to_string());
+    }
+    mode
+}
+
+/// A custom mode that runs a legacy post-processing prompt through the user's
+/// own provider, exactly as the old post-processing shortcut did.
+pub fn legacy_post_process_mode(id: &str, name: &str, prompt: &str) -> PressayMode {
+    let name = name.trim();
+    PressayMode {
+        id: id.to_string(),
+        name: if name.is_empty() {
+            "Post-traitement"
+        } else {
+            name
+        }
+        .chars()
+        .take(60)
+        .collect(),
+        description: "Ancien raccourci de post-traitement.".to_string(),
+        route: ProcessingRoute::Byok,
+        steps: vec![step(
+            "transform",
+            ModeStepKind::Transform,
+            Some(&prompt.replace("${output}", "${transcript}")),
+        )],
+        tone: None,
+        length: None,
+        language: None,
+        is_builtin: false,
+    }
 }
 
 pub fn portable_productivity_bundle(
@@ -1143,12 +1242,41 @@ fn validate_variables(value: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn remote_modes_keep_the_dictation_language() {
+        let note = builtin_modes()
+            .into_iter()
+            .find(|mode| mode.id == "note")
+            .unwrap();
+        let instruction = with_mode_language_rule("Turn ${transcript} into a note.", &note);
+        assert!(instruction.starts_with("Turn ${transcript} into a note."));
+        assert!(instruction.ends_with("Never translate it."));
+    }
+
+    #[test]
+    fn translation_and_targeted_modes_get_their_own_language_rule() {
+        let modes = builtin_modes();
+        let translation = modes.iter().find(|mode| mode.id == "translation").unwrap();
+        assert_eq!(mode_language_rule(translation), None);
+
+        let mut targeted = translation.clone();
+        targeted.language = Some("es".to_string());
+        assert_eq!(
+            mode_language_rule(&targeted).as_deref(),
+            Some("Write the result in the language whose code is \"es\".")
+        );
+
+        targeted.language = Some("auto".to_string());
+        assert_eq!(mode_language_rule(&targeted), None);
+    }
+
     use super::*;
 
     #[test]
     fn builtin_modes_are_valid_and_ids_are_unique() {
         let modes = builtin_modes();
-        assert_eq!(modes.len(), 12);
+        assert_eq!(modes.len(), 13);
         let mut ids = HashSet::new();
         for mode in modes {
             validate_mode(&mode).unwrap();

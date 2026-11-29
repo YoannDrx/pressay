@@ -1,16 +1,16 @@
 use crate::audio_toolkit::{
     apply_custom_words, apply_dictionary_entries, detect_output_language,
-    normalize_transcription_output, remove_filler_words, OutputLanguageEvidence,
+    normalize_transcription_output, reads_as_english_instead_of, remove_filler_words,
+    OutputLanguageEvidence,
 };
 use crate::managers::audio::AudioRecordingManager;
-use crate::managers::model::{EngineType, ModelManager};
+use crate::managers::model::{EngineType, ModelInfo, ModelManager};
 use crate::managers::model_capabilities::{
     honors_language_hint, CapabilityProber, GgufHeaderProber,
 };
 use crate::productivity::dictionary_prompt_terms;
 use crate::settings::{
-    get_settings, AppSettings, ModelUnloadTimeout, OrtAcceleratorSetting,
-    TranscribeAcceleratorSetting,
+    get_settings, AppSettings, ModelUnloadTimeout, TranscribeAcceleratorSetting,
 };
 use anyhow::Result;
 use log::{debug, error, info, warn};
@@ -27,18 +27,6 @@ use transcribe_cpp::{
     Backend, CancelToken, Feature, Model, ModelOptions, RunExtension, RunOptions, Session,
     StreamOptions, Task, WhisperRunOptions,
 };
-use transcribe_rs::{
-    onnx::{
-        canary::CanaryModel,
-        cohere::CohereModel,
-        gigaam::GigaAMModel,
-        moonshine::{MoonshineModel, MoonshineVariant, StreamingModel},
-        parakeet::{ParakeetModel, ParakeetParams, TimestampGranularity},
-        sense_voice::{SenseVoiceModel, SenseVoiceParams},
-        Quantization,
-    },
-    SpeechModel, TranscribeOptions,
-};
 
 const STREAM_PERF_LOG_INTERVAL: Duration = Duration::from_secs(5);
 const STREAM_FINALIZE_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -51,6 +39,18 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
     } else {
         "unknown panic".to_string()
     }
+}
+
+/// Emitted when a dictation came out in English although the user chose
+/// another language, and the active model cannot be told which language to use.
+#[derive(Clone, Debug, Serialize)]
+pub struct DictationLanguageFallbackEvent {
+    /// The language the user dictates in (their persisted choice).
+    pub expected_language: String,
+    /// Whether the text was re-transcribed in that language.
+    pub rescued: bool,
+    /// The model that re-transcribed it, when one was available.
+    pub fallback_model: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -185,13 +185,6 @@ enum LoadedEngine {
     /// transcribe-cpp. Holds the live `Session`, which keeps its `Model` alive
     /// internally, so repeated dictation reuses the session without reloading.
     TranscribeCpp(Session),
-    Parakeet(ParakeetModel),
-    Moonshine(MoonshineModel),
-    MoonshineStreaming(StreamingModel),
-    SenseVoice(SenseVoiceModel),
-    GigaAM(GigaAMModel),
-    Canary(CanaryModel),
-    Cohere(CohereModel),
 }
 
 /// RAII guard that clears the `is_loading` flag and notifies waiters on drop.
@@ -304,6 +297,11 @@ pub struct TranscriptionManager {
     /// action layer when cancellation is requested.
     active_cancel: Arc<Mutex<Option<(u64, CancelToken)>>>,
     next_cancel_id: Arc<AtomicU64>,
+    /// A language-aware model kept beside the main one, used only to redo a
+    /// dictation that came out in the wrong language (see
+    /// [`TranscriptionManager::rescue_dictation_language`]). Freed with the
+    /// main model.
+    language_fallback: Arc<Mutex<Option<(String, Session)>>>,
 }
 
 fn requested_model_requires_load(
@@ -336,6 +334,7 @@ impl TranscriptionManager {
             active_engine_lease: Arc::new(AtomicU64::new(0)),
             active_cancel: Arc::new(Mutex::new(None)),
             next_cancel_id: Arc::new(AtomicU64::new(1)),
+            language_fallback: Arc::new(Mutex::new(None)),
         };
 
         // Start the idle watcher
@@ -489,6 +488,7 @@ impl TranscriptionManager {
             // Dropping the engine frees all resources
             *engine = None;
         }
+        self.drop_language_fallback();
         {
             let mut current_model = self.current_model_id.lock().unwrap();
             *current_model = None;
@@ -511,6 +511,145 @@ impl TranscriptionManager {
             unload_duration.as_millis()
         );
         Ok(())
+    }
+
+    fn drop_language_fallback(&self) {
+        let mut slot = self
+            .language_fallback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *slot = None;
+    }
+
+    /// Redo a dictation that came out in English although the user chose
+    /// another language, with a model that honors the language.
+    ///
+    /// Only for models that ignore language hints (Parakeet V3 detects the
+    /// language on every utterance and sometimes answers in English on short
+    /// clips). Returns the re-transcribed text, or `None` to keep `text`.
+    fn rescue_dictation_language(
+        &self,
+        audio: &[f32],
+        settings: &AppSettings,
+        active_model: &str,
+        text: &str,
+        cancel_token: &CancelToken,
+    ) -> Option<String> {
+        let language = settings.selected_language.as_str();
+        if language == "auto" || settings.translate_to_english || text.trim().is_empty() {
+            return None;
+        }
+        let info = self.model_manager.get_model_info(active_model)?;
+        if info.honors_language_hint || !reads_as_english_instead_of(text, language) {
+            return None;
+        }
+
+        let models = self.model_manager.get_available_models();
+        let fallback = pick_language_fallback_model(&models, active_model, language);
+        let rescued = fallback.as_deref().and_then(|model_id| {
+            let started = Instant::now();
+            match self.run_language_fallback(
+                model_id,
+                audio,
+                Task::Transcribe,
+                Some(base_language_code(language).to_string()),
+                cancel_token,
+            ) {
+                Ok(rescued) if !rescued.trim().is_empty() => {
+                    info!(
+                        "Dictation came out in English instead of '{}'; re-transcribed with '{}' in {} ms",
+                        language,
+                        model_id,
+                        started.elapsed().as_millis()
+                    );
+                    Some(rescued)
+                }
+                Ok(_) => None,
+                Err(e) => {
+                    warn!("Language fallback with '{}' failed: {}", model_id, e);
+                    None
+                }
+            }
+        });
+        if fallback.is_none() {
+            warn!(
+                "Dictation came out in English instead of '{}' and no language-aware model is installed",
+                language
+            );
+        }
+
+        let _ = self.app_handle.emit(
+            "dictation-language-fallback",
+            DictationLanguageFallbackEvent {
+                expected_language: language.to_string(),
+                rescued: rescued.is_some(),
+                fallback_model: fallback,
+            },
+        );
+        rescued
+    }
+
+    /// Runs `audio` through the side model (`language_fallback`), loading it
+    /// first if needed. `language` is the source language hint.
+    fn run_language_fallback(
+        &self,
+        model_id: &str,
+        audio: &[f32],
+        task: Task,
+        language: Option<String>,
+        cancel_token: &CancelToken,
+    ) -> Result<String> {
+        let mut slot = self
+            .language_fallback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().map(|(id, _)| id.as_str()) != Some(model_id) {
+            *slot = None;
+            let path = self.model_manager.get_model_path(model_id)?;
+            let settings = get_settings(&self.app_handle);
+            let accelerator = settings.transcribe_accelerator;
+            let options = ModelOptions {
+                backend: select_transcribe_backend(accelerator),
+                device: device_for_index(resolve_gpu_device(
+                    accelerator,
+                    settings.transcribe_gpu_device,
+                )),
+                ..Default::default()
+            };
+            let model = Model::load_with(&path, &options)
+                .map_err(|e| anyhow::anyhow!("could not load '{}': {}", model_id, e))?;
+            let session = model
+                .session()
+                .map_err(|e| anyhow::anyhow!("could not open '{}': {}", model_id, e))?;
+            *slot = Some((model_id.to_string(), session));
+        }
+
+        let Some((_, session)) = slot.as_mut() else {
+            return Err(anyhow::anyhow!("language fallback model is not loaded"));
+        };
+        let target_language = matches!(task, Task::Translate).then(|| "en".to_string());
+        let run_options = RunOptions {
+            task,
+            language,
+            target_language,
+            ..Default::default()
+        };
+        session.set_cancel_token(cancel_token);
+        let result = catch_unwind(AssertUnwindSafe(|| session.run(audio, &run_options)));
+        session.clear_cancel_token();
+        match result {
+            Ok(run) => run
+                .map(|t| t.text)
+                .map_err(|e| anyhow::anyhow!("transcription failed: {}", e)),
+            Err(payload) => {
+                // Unknown native state: never reuse this session.
+                *slot = None;
+                Err(anyhow::anyhow!(
+                    "engine panicked: {}",
+                    panic_payload_message(payload.as_ref())
+                ))
+            }
+        }
     }
 
     fn now_ms() -> u64 {
@@ -597,6 +736,7 @@ impl TranscriptionManager {
             let mut engine = self.lock_engine();
             *engine = None;
         }
+        self.drop_language_fallback();
         {
             let mut current_model = self.current_model_id.lock().unwrap();
             *current_model = None;
@@ -637,7 +777,8 @@ impl TranscriptionManager {
                 };
                 let model_options = ModelOptions {
                     backend,
-                    gpu_device,
+                    device: device_for_index(gpu_device),
+                    ..Default::default()
                 };
                 let model = Model::load_with(&model_path, &model_options).map_err(|e| {
                     let error_msg = format!("Failed to load whisper model {}: {}", model_id, e);
@@ -659,7 +800,7 @@ impl TranscriptionManager {
                 // loaded model's real ones (GGUF metadata) so badges/gating
                 // reflect runtime truth, not the pre-download probe. The
                 // load-completed event below triggers the frontend refresh.
-                let caps = session.model().capabilities();
+                let caps = run_caps(&session.model());
                 let honors_language_hint = honors_language_hint(
                     Some(session.model().arch().as_str()),
                     GgufHeaderProber.probe_file(&model_path).language_prompts,
@@ -685,74 +826,12 @@ impl TranscriptionManager {
                 );
                 LoadedEngine::TranscribeCpp(session)
             }
-            EngineType::Parakeet => {
-                let engine =
-                    ParakeetModel::load(&model_path, &Quantization::Int8).map_err(|e| {
-                        let error_msg =
-                            format!("Failed to load parakeet model {}: {}", model_id, e);
-                        emit_loading_failed(&error_msg);
-                        anyhow::anyhow!(error_msg)
-                    })?;
-                LoadedEngine::Parakeet(engine)
-            }
-            EngineType::Moonshine => {
-                let engine = MoonshineModel::load(
-                    &model_path,
-                    MoonshineVariant::Base,
-                    &Quantization::default(),
-                )
-                .map_err(|e| {
-                    let error_msg = format!("Failed to load moonshine model {}: {}", model_id, e);
-                    emit_loading_failed(&error_msg);
-                    anyhow::anyhow!(error_msg)
-                })?;
-                LoadedEngine::Moonshine(engine)
-            }
-            EngineType::MoonshineStreaming => {
-                let engine = StreamingModel::load(&model_path, 0, &Quantization::default())
-                    .map_err(|e| {
-                        let error_msg = format!(
-                            "Failed to load moonshine streaming model {}: {}",
-                            model_id, e
-                        );
-                        emit_loading_failed(&error_msg);
-                        anyhow::anyhow!(error_msg)
-                    })?;
-                LoadedEngine::MoonshineStreaming(engine)
-            }
-            EngineType::SenseVoice => {
-                let engine =
-                    SenseVoiceModel::load(&model_path, &Quantization::Int8).map_err(|e| {
-                        let error_msg =
-                            format!("Failed to load SenseVoice model {}: {}", model_id, e);
-                        emit_loading_failed(&error_msg);
-                        anyhow::anyhow!(error_msg)
-                    })?;
-                LoadedEngine::SenseVoice(engine)
-            }
-            EngineType::GigaAM => {
-                let engine = GigaAMModel::load(&model_path, &Quantization::Int8).map_err(|e| {
-                    let error_msg = format!("Failed to load gigaam model {}: {}", model_id, e);
-                    emit_loading_failed(&error_msg);
-                    anyhow::anyhow!(error_msg)
-                })?;
-                LoadedEngine::GigaAM(engine)
-            }
-            EngineType::Canary => {
-                let engine = CanaryModel::load(&model_path, &Quantization::Int8).map_err(|e| {
-                    let error_msg = format!("Failed to load canary model {}: {}", model_id, e);
-                    emit_loading_failed(&error_msg);
-                    anyhow::anyhow!(error_msg)
-                })?;
-                LoadedEngine::Canary(engine)
-            }
-            EngineType::Cohere => {
-                let engine = CohereModel::load(&model_path, &Quantization::Int8).map_err(|e| {
-                    let error_msg = format!("Failed to load cohere model {}: {}", model_id, e);
-                    emit_loading_failed(&error_msg);
-                    anyhow::anyhow!(error_msg)
-                })?;
-                LoadedEngine::Cohere(engine)
+            // Only GGUF models run since ONNX Runtime was removed; the
+            // signed catalog contains nothing else.
+            other => {
+                let error_msg = format!("Unsupported engine {:?} for model {}", other, model_id);
+                emit_loading_failed(&error_msg);
+                return Err(anyhow::anyhow!(error_msg));
             }
         };
 
@@ -870,13 +949,9 @@ impl TranscriptionManager {
     /// its real backend string; ONNX engines report "onnx"; `None` when no
     /// model is loaded.
     pub fn current_backend(&self) -> Option<String> {
-        match self.lock_engine().as_ref() {
-            Some(LoadedEngine::TranscribeCpp(session)) => {
-                Some(session.model().backend().to_string())
-            }
-            Some(_) => Some("onnx".to_string()),
-            None => None,
-        }
+        self.lock_engine()
+            .as_ref()
+            .map(|LoadedEngine::TranscribeCpp(session)| session.model().backend().to_string())
     }
 
     /// Whether a live streaming run is currently in flight.
@@ -979,7 +1054,8 @@ impl TranscriptionManager {
             }
         };
         let (_cancel_guard, cancel_token) = self.begin_cancel_scope();
-        if let LoadedEngine::TranscribeCpp(session) = &mut engine {
+        {
+            let LoadedEngine::TranscribeCpp(session) = &mut engine;
             session.set_cancel_token(&cancel_token);
         }
 
@@ -989,7 +1065,7 @@ impl TranscriptionManager {
         let (supports_streaming, supports_translate, languages) = match &engine {
             LoadedEngine::TranscribeCpp(session) => {
                 let model = session.model();
-                let caps = model.capabilities();
+                let caps = run_caps(&model);
                 info!(
                     "Live preview: model '{}' arch='{}' variant='{}' supports_streaming={} \
                      supports_translate={} languages={:?}",
@@ -1006,18 +1082,11 @@ impl TranscriptionManager {
                     caps.languages,
                 )
             }
-            _ => {
-                info!(
-                    "Live preview: model '{}' is not a transcribe-cpp model; \
-                     streaming is unavailable, using batch transcription",
-                    model_id
-                );
-                (false, false, Vec::new())
-            }
         };
 
         if !supports_streaming {
-            if let LoadedEngine::TranscribeCpp(session) = &mut engine {
+            {
+                let LoadedEngine::TranscribeCpp(session) = &mut engine;
                 session.clear_cancel_token();
             }
             self.return_engine(engine, &model_id);
@@ -1058,10 +1127,7 @@ impl TranscriptionManager {
         let mut finalize_reply: Option<mpsc::Sender<Option<FinalizedStreamText>>> = None;
         let mut finalize_result: Option<Option<FinalizedStreamText>> = None;
         let stream_started = 'stream: {
-            let session = match &mut engine {
-                LoadedEngine::TranscribeCpp(s) => s,
-                _ => break 'stream false,
-            };
+            let LoadedEngine::TranscribeCpp(session) = &mut engine;
 
             // Read the backend string before beginning the stream — the
             // `Stream` borrows `session` mutably for its lifetime, so we can't
@@ -1179,7 +1245,8 @@ impl TranscriptionManager {
             // failed); drain so the finalize handshake still completes and the
             // caller falls back to batch transcription. Return the engine first
             // so the fallback can immediately use it.
-            if let LoadedEngine::TranscribeCpp(session) = &mut engine {
+            {
+                let LoadedEngine::TranscribeCpp(session) = &mut engine;
                 session.clear_cancel_token();
             }
             self.return_engine(engine, &model_id);
@@ -1187,7 +1254,8 @@ impl TranscriptionManager {
             return;
         }
 
-        if let LoadedEngine::TranscribeCpp(session) = &mut engine {
+        {
+            let LoadedEngine::TranscribeCpp(session) = &mut engine;
             session.clear_cancel_token();
         }
         self.return_engine(engine, &model_id);
@@ -1291,6 +1359,68 @@ impl TranscriptionManager {
         audio: Vec<f32>,
         language_override: Option<&str>,
     ) -> Result<String> {
+        self.transcribe_with_options(audio, language_override, false)
+    }
+
+    /// Whether a dictation can be translated to English locally: the loaded
+    /// model translates, or an installed Whisper model can.
+    pub fn can_translate_to_english(&self) -> bool {
+        let settings = get_settings(&self.app_handle);
+        let active_model = self
+            .get_current_model()
+            .unwrap_or_else(|| settings.selected_model.clone());
+        self.model_manager
+            .get_model_info(&active_model)
+            .is_some_and(|info| info.supports_translation)
+            || pick_translation_model(&self.model_manager.get_available_models(), &active_model)
+                .is_some()
+    }
+
+    /// Transcribes and translates to English on this Mac or PC, with the
+    /// loaded model when it translates, otherwise with an installed Whisper
+    /// model. Used by the "Dictate and translate" shortcut, free for English.
+    pub fn transcribe_to_english(
+        &self,
+        audio: Vec<f32>,
+        language_override: Option<&str>,
+    ) -> Result<String> {
+        let settings = get_settings(&self.app_handle);
+        let active_model = self
+            .get_current_model()
+            .unwrap_or_else(|| settings.selected_model.clone());
+        let active_translates = self
+            .model_manager
+            .get_model_info(&active_model)
+            .is_some_and(|info| info.supports_translation);
+        if active_translates {
+            return self.transcribe_with_options(audio, language_override, true);
+        }
+
+        let model_id =
+            pick_translation_model(&self.model_manager.get_available_models(), &active_model)
+                .ok_or_else(|| anyhow::anyhow!("No installed model can translate to English"))?;
+        let mut language = settings.selected_language.clone();
+        apply_language_override_value(&mut language, language_override);
+        let source = (language != "auto").then(|| base_language_code(&language).to_string());
+        let (_cancel_guard, cancel_token) = self.begin_cancel_scope();
+        let started = Instant::now();
+        let text =
+            self.run_language_fallback(&model_id, &audio, Task::Translate, source, &cancel_token)?;
+        info!(
+            "Translated to English with '{}' in {} ms",
+            model_id,
+            started.elapsed().as_millis()
+        );
+        self.touch_activity();
+        Ok(normalize_transcription_output(&text))
+    }
+
+    fn transcribe_with_options(
+        &self,
+        audio: Vec<f32>,
+        language_override: Option<&str>,
+        force_translate_to_english: bool,
+    ) -> Result<String> {
         #[cfg(debug_assertions)]
         if std::env::var("HANDY_FORCE_TRANSCRIPTION_FAILURE").is_ok() {
             return Err(anyhow::anyhow!(
@@ -1329,6 +1459,9 @@ impl TranscriptionManager {
         // Get current settings for configuration
         let mut settings = get_settings(&self.app_handle);
         apply_language_override(&mut settings, language_override);
+        if force_translate_to_english {
+            settings.translate_to_english = true;
+        }
 
         // Validate selected language against the model's supported languages.
         // If the language isn't supported, fall back to "auto" to prevent errors.
@@ -1362,7 +1495,7 @@ impl TranscriptionManager {
         // Feature::InitialPrompt yet reject the whisper-kind run extension
         // with INVALID_ARG, so the whisper extension must be gated on the
         // arch, not on the feature (see #1601).
-        let mut model_is_whisper = false;
+        let model_is_whisper: bool;
 
         // Perform transcription with the appropriate engine.
         // We use catch_unwind to prevent engine panics from poisoning the mutex,
@@ -1386,7 +1519,8 @@ impl TranscriptionManager {
             drop(engine_guard);
 
             let (_cancel_guard, cancel_token) = self.begin_cancel_scope();
-            if let LoadedEngine::TranscribeCpp(session) = &mut engine {
+            {
+                let LoadedEngine::TranscribeCpp(session) = &mut engine;
                 session.set_cancel_token(&cancel_token);
             }
 
@@ -1395,18 +1529,15 @@ impl TranscriptionManager {
             // ModelManager copy. The whisper run extension is kind-tagged, so
             // non-whisper archs (parakeet, voxtral, …) reject it with
             // INVALID_ARG; attach it — and translate — only where supported.
-            let mut model_supports_translate = false;
-            let mut model_languages = self
-                .model_manager
-                .get_model_info(&active_model)
-                .map(|info| info.supported_languages)
-                .unwrap_or_default();
+            let model_supports_translate: bool;
+            let model_languages: Vec<String>;
             let mut output_was_translated = false;
             let mut applied_language_hint: Option<String> = None;
             let mut model_detected_language: Option<String> = None;
-            if let LoadedEngine::TranscribeCpp(session) = &engine {
+            {
+                let LoadedEngine::TranscribeCpp(session) = &engine;
                 let model = session.model();
-                let caps = model.capabilities();
+                let caps = run_caps(&model);
                 let model_takes_initial_prompt = model.supports(Feature::InitialPrompt);
                 model_is_whisper = model.arch() == "whisper";
                 model_supports_translate = caps.supports_translate;
@@ -1479,87 +1610,11 @@ impl TranscriptionManager {
                                 anyhow::anyhow!("transcribe-cpp transcription failed: {}", e)
                             })
                     }
-                    LoadedEngine::Parakeet(parakeet_engine) => {
-                        let params = ParakeetParams {
-                            timestamp_granularity: Some(TimestampGranularity::Segment),
-                            ..Default::default()
-                        };
-                        parakeet_engine
-                            .transcribe_with(&audio, &params)
-                            .map(|r| r.text)
-                            .map_err(|e| anyhow::anyhow!("Parakeet transcription failed: {}", e))
-                    }
-                    LoadedEngine::Moonshine(moonshine_engine) => moonshine_engine
-                        .transcribe(&audio, &TranscribeOptions::default())
-                        .map(|r| r.text)
-                        .map_err(|e| anyhow::anyhow!("Moonshine transcription failed: {}", e)),
-                    LoadedEngine::MoonshineStreaming(streaming_engine) => streaming_engine
-                        .transcribe(&audio, &TranscribeOptions::default())
-                        .map(|r| r.text)
-                        .map_err(|e| {
-                            anyhow::anyhow!("Moonshine streaming transcription failed: {}", e)
-                        }),
-                    LoadedEngine::SenseVoice(sense_voice_engine) => {
-                        let language = match normalize_cjk_language(&validated_language) {
-                            "zh" => Some("zh".to_string()),
-                            "en" => Some("en".to_string()),
-                            "ja" => Some("ja".to_string()),
-                            "ko" => Some("ko".to_string()),
-                            "yue" => Some("yue".to_string()),
-                            _ => None,
-                        };
-                        applied_language_hint = language.clone();
-                        let params = SenseVoiceParams {
-                            language,
-                            use_itn: Some(true),
-                        };
-                        sense_voice_engine
-                            .transcribe_with(&audio, &params)
-                            .map(|r| r.text)
-                            .map_err(|e| anyhow::anyhow!("SenseVoice transcription failed: {}", e))
-                    }
-                    LoadedEngine::GigaAM(gigaam_engine) => gigaam_engine
-                        .transcribe(&audio, &TranscribeOptions::default())
-                        .map(|r| r.text)
-                        .map_err(|e| anyhow::anyhow!("GigaAM transcription failed: {}", e)),
-                    LoadedEngine::Canary(canary_engine) => {
-                        output_was_translated = settings.translate_to_english;
-                        let lang = if validated_language == "auto" {
-                            None
-                        } else {
-                            Some(validated_language.clone())
-                        };
-                        applied_language_hint = lang.clone();
-                        let options = TranscribeOptions {
-                            language: lang,
-                            translate: settings.translate_to_english,
-                            ..Default::default()
-                        };
-                        canary_engine
-                            .transcribe(&audio, &options)
-                            .map(|r| r.text)
-                            .map_err(|e| anyhow::anyhow!("Canary transcription failed: {}", e))
-                    }
-                    LoadedEngine::Cohere(cohere_engine) => {
-                        let lang = if validated_language == "auto" {
-                            None
-                        } else {
-                            Some(normalize_cjk_language(&validated_language).to_string())
-                        };
-                        applied_language_hint = lang.clone();
-                        let options = TranscribeOptions {
-                            language: lang,
-                            ..Default::default()
-                        };
-                        cohere_engine
-                            .transcribe(&audio, &options)
-                            .map(|r| r.text)
-                            .map_err(|e| anyhow::anyhow!("Cohere transcription failed: {}", e))
-                    }
                 }
             }));
 
-            if let LoadedEngine::TranscribeCpp(session) = &mut engine {
+            {
+                let LoadedEngine::TranscribeCpp(session) = &mut engine;
                 session.clear_cancel_token();
             }
 
@@ -1603,6 +1658,22 @@ impl TranscriptionManager {
                         panic_msg
                     ));
                 }
+            };
+
+            let text = match self.rescue_dictation_language(
+                &audio,
+                &settings,
+                &active_model,
+                &text,
+                &cancel_token,
+            ) {
+                Some(rescued) => {
+                    applied_language_hint = Some(settings.selected_language.clone());
+                    model_detected_language = None;
+                    output_was_translated = false;
+                    rescued
+                }
+                None => text,
             };
 
             let output_language = with_model_detected_language(
@@ -1780,6 +1851,98 @@ fn normalize_cjk_language(language: &str) -> &str {
         "zh-Hans" | "zh-Hant" => "zh",
         other => other,
     }
+}
+
+/// The installed model to redo a wrong-language dictation with: one that
+/// honors language hints and knows `language`. Whisper Turbo first (fast and
+/// accurate), then the most accurate: the rescue is rare, and on short clips
+/// Whisper Small often does worse than the text it replaces.
+fn pick_language_fallback_model(
+    models: &[ModelInfo],
+    active_model: &str,
+    language: &str,
+) -> Option<String> {
+    let wanted = base_language_code(language);
+    models
+        .iter()
+        .filter(|m| {
+            m.id != active_model
+                && m.is_downloaded
+                && m.honors_language_hint
+                && matches!(m.engine_type, EngineType::TranscribeCpp)
+                && m.supported_languages
+                    .iter()
+                    .any(|l| base_language_code(l).eq_ignore_ascii_case(wanted))
+        })
+        .max_by(|a, b| {
+            let turbo = |m: &ModelInfo| m.id.to_ascii_lowercase().contains("turbo");
+            turbo(a)
+                .cmp(&turbo(b))
+                .then(a.accuracy_score.total_cmp(&b.accuracy_score))
+        })
+        .map(|m| m.id.clone())
+}
+
+/// An installed model that can translate to English, other than the active
+/// one: the most accurate.
+fn pick_translation_model(models: &[ModelInfo], active_model: &str) -> Option<String> {
+    models
+        .iter()
+        .filter(|m| {
+            m.id != active_model
+                && m.is_downloaded
+                && m.supports_translation
+                && matches!(m.engine_type, EngineType::TranscribeCpp)
+        })
+        .max_by(|a, b| a.accuracy_score.total_cmp(&b.accuracy_score))
+        .map(|m| m.id.clone())
+}
+
+fn apply_language_override_value(language: &mut String, language_override: Option<&str>) {
+    if let Some(value) = language_override.filter(|value| !value.trim().is_empty()) {
+        *language = value.to_string();
+    }
+}
+
+/// The capabilities Pressay reads from a loaded transcribe-cpp model. Since
+/// transcribe-cpp 0.4 reading them can fail; a model whose capabilities
+/// cannot be read is treated as transcription-only, in its own languages.
+struct RunCaps {
+    supports_streaming: bool,
+    supports_translate: bool,
+    supports_language_detect: bool,
+    languages: Vec<String>,
+}
+
+fn run_caps(model: &Model) -> RunCaps {
+    match model.capabilities() {
+        Ok(caps) => RunCaps {
+            supports_streaming: caps.supports_streaming,
+            supports_translate: caps.supports_translate,
+            supports_language_detect: caps.supports_language_detect,
+            languages: caps.languages,
+        },
+        Err(e) => {
+            warn!("Could not read model capabilities: {}", e);
+            RunCaps {
+                supports_streaming: false,
+                supports_translate: false,
+                supports_language_detect: false,
+                languages: Vec::new(),
+            }
+        }
+    }
+}
+
+/// The compute device for a registry index; `0` (or a vanished device) lets
+/// transcribe-cpp apply its automatic policy for the backend.
+fn device_for_index(index: i32) -> Option<transcribe_cpp::Device> {
+    if index <= 0 {
+        return None;
+    }
+    transcribe_compute_devices()
+        .into_iter()
+        .find(|device| device.index == Some(index as usize))
 }
 
 fn base_language_code(language: &str) -> &str {
@@ -2173,31 +2336,19 @@ fn resolve_gpu_device(setting: TranscribeAcceleratorSetting, gpu_device: i32) ->
     }
 }
 
-/// Apply the user's ORT accelerator preference to the transcribe-rs global.
-/// Called on startup and before loading a model.
+/// Log the accelerator preference before loading a model. Called on startup
+/// and before loading a model.
 ///
 /// The transcribe.cpp (whisper-family) backend is no longer set here: it is
 /// chosen at model-load time from [`select_transcribe_backend`], so changing the
 /// accelerator only needs a model reload (see `reload_model_on_next_use`).
 pub fn apply_accelerator_settings(app: &tauri::AppHandle) {
-    use transcribe_rs::accel;
-
     let settings = get_settings(app);
 
     info!(
         "transcribe.cpp accelerator preference: {:?} (applied on next model load)",
         settings.transcribe_accelerator
     );
-
-    let ort_pref = match settings.ort_accelerator {
-        OrtAcceleratorSetting::Auto => accel::OrtAccelerator::Auto,
-        OrtAcceleratorSetting::Cpu => accel::OrtAccelerator::CpuOnly,
-        OrtAcceleratorSetting::Cuda => accel::OrtAccelerator::Cuda,
-        OrtAcceleratorSetting::DirectMl => accel::OrtAccelerator::DirectMl,
-        OrtAcceleratorSetting::Rocm => accel::OrtAccelerator::Rocm,
-    };
-    accel::set_ort_accelerator(ort_pref);
-    info!("ORT accelerator set to: {}", ort_pref);
 }
 
 #[derive(Serialize, Clone, Debug, Type)]
@@ -2285,12 +2436,8 @@ pub struct AvailableAccelerators {
 
 /// Return the accelerators available to this process on its current host.
 pub fn get_available_accelerators() -> AvailableAccelerators {
-    use transcribe_rs::accel::OrtAccelerator;
-
-    let ort_options: Vec<String> = OrtAccelerator::available()
-        .into_iter()
-        .map(|a| a.to_string())
-        .collect();
+    // No ONNX Runtime engine remains; the setting is kept for stored values.
+    let ort_options: Vec<String> = Vec::new();
 
     let transcribe_options = available_transcribe_accelerators(transcribe_gpu_disabled_for_host());
 
@@ -2342,6 +2489,81 @@ mod tests {
 
     fn languages(codes: &[&str]) -> Vec<String> {
         codes.iter().map(|code| (*code).to_string()).collect()
+    }
+
+    fn fallback_candidate(
+        id: &str,
+        size_mb: u64,
+        honors_language_hint: bool,
+        downloaded: bool,
+        langs: &[&str],
+    ) -> ModelInfo {
+        ModelInfo {
+            id: id.to_string(),
+            name: id.to_string(),
+            description: String::new(),
+            filename: format!("{id}.gguf"),
+            source: crate::managers::model::ModelSource::Local,
+            size_mb,
+            is_downloaded: downloaded,
+            is_downloading: false,
+            partial_size: 0,
+            is_directory: false,
+            engine_type: EngineType::TranscribeCpp,
+            accuracy_score: 0.5,
+            speed_score: 0.5,
+            supports_translation: false,
+            is_recommended: false,
+            supported_languages: languages(langs),
+            supports_language_selection: honors_language_hint,
+            is_custom: false,
+            supports_streaming: false,
+            supports_language_detection: true,
+            honors_language_hint,
+        }
+    }
+
+    #[test]
+    fn language_fallback_prefers_turbo_then_the_most_accurate_whisper() {
+        let mut large = fallback_candidate("whisper-large-v3", 1100, true, true, &["en", "fr"]);
+        large.accuracy_score = 0.9;
+        let mut small = fallback_candidate("whisper-small", 260, true, true, &["en", "fr"]);
+        small.accuracy_score = 0.6;
+        let models = vec![
+            fallback_candidate("parakeet-v3", 650, false, true, &["en", "fr"]),
+            small,
+            large,
+        ];
+        assert_eq!(
+            pick_language_fallback_model(&models, "parakeet-v3", "fr").as_deref(),
+            Some("whisper-large-v3")
+        );
+
+        let mut with_turbo = models.clone();
+        with_turbo.push(fallback_candidate(
+            "whisper-large-v3-turbo",
+            850,
+            true,
+            true,
+            &["en", "fr"],
+        ));
+        assert_eq!(
+            pick_language_fallback_model(&with_turbo, "parakeet-v3", "fr-FR").as_deref(),
+            Some("whisper-large-v3-turbo")
+        );
+    }
+
+    #[test]
+    fn language_fallback_skips_missing_unaware_or_unsupported_models() {
+        let models = vec![
+            fallback_candidate("parakeet-v3", 650, false, true, &["en", "fr"]),
+            fallback_candidate("whisper-small", 260, true, false, &["en", "fr"]),
+            fallback_candidate("english-only", 100, true, true, &["en"]),
+        ];
+        assert_eq!(
+            pick_language_fallback_model(&models, "parakeet-v3", "fr"),
+            None
+        );
     }
 
     #[test]
