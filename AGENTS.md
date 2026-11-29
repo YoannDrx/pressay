@@ -107,7 +107,7 @@ Pressay is a local-first speech-to-text application for macOS and Windows, built
 ### Application Flow
 
 1. **Initialization:** App starts minimized to tray, loads settings, initializes managers
-2. **Model Setup:** First-run downloads a model from the signed catalog (`src-tauri/src/catalog/`): Parakeet V3, Whisper Small or Whisper Large v3, all GGUF through transcribe-cpp
+2. **Model Setup:** First-run downloads a model from the signed catalog (`src-tauri/src/catalog/`): Parakeet V3, Whisper Small, Whisper Large v3 Turbo or Whisper Large v3, all GGUF through transcribe-cpp
 3. **Recording:** Global shortcut triggers audio recording with VAD filtering
 4. **Processing:** Audio sent to Whisper model for transcription
 5. **Output:** Text pasted to active application via system clipboard
