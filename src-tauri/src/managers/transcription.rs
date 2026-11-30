@@ -1,7 +1,6 @@
 use crate::audio_toolkit::{
-    apply_custom_words, apply_dictionary_entries, detect_output_language,
-    normalize_transcription_output, reads_as_english_instead_of, remove_filler_words,
-    OutputLanguageEvidence,
+    apply_custom_words, apply_dictionary_entries, detect_output_language, language_switch_evidence,
+    normalize_transcription_output, remove_filler_words, OutputLanguageEvidence,
 };
 use crate::managers::audio::AudioRecordingManager;
 use crate::managers::model::{EngineType, ModelInfo, ModelManager};
@@ -540,9 +539,18 @@ impl TranscriptionManager {
             return None;
         }
         let info = self.model_manager.get_model_info(active_model)?;
-        if info.honors_language_hint || !reads_as_english_instead_of(text, language) {
+        if info.honors_language_hint {
             return None;
         }
+        let evidence = language_switch_evidence(text, language)?;
+        if !evidence.switched {
+            debug!("Language guard ('{}'): no switch, {:?}", language, evidence);
+            return None;
+        }
+        info!(
+            "Language guard ('{}'): dictation switched to English, {:?}",
+            language, evidence
+        );
 
         let models = self.model_manager.get_available_models();
         let fallback = pick_language_fallback_model(&models, active_model, language);
