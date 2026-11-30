@@ -39,7 +39,7 @@ jobs:
         with:
           bun-version-file: ".bun-version"
 
-      - uses: cachix/install-nix-action@v31
+      - uses: cachix/install-nix-action@v32
         with:
           nix_path: nixpkgs=channel:nixos-unstable
 
