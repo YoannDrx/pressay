@@ -53,12 +53,12 @@ tauri = { version = "2.12.5", features = [ "protocol-asset",
 tauri-plugin-log = "2.10.1"
 tauri-plugin-opener = "2.5.2"
 tauri-plugin-store = "2.5.0"
-tauri-plugin-os = "2.3.2"
+tauri-plugin-os = "2.4.0"
 tauri-plugin-clipboard-manager = "2.3.2"
 tauri-plugin-macos-permissions = "2.3.0"
 tauri-plugin-process = "2.3.1"
 rusqlite_migration = "2.7"
-tauri-plugin-fs = "2.4.4"
+tauri-plugin-fs = "2.7.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rdev = { git = "https://github.com/rustdesk-org/rdev", rev = "a90dbe1172f8832f54c97c62e823c5a34af5fdfe" }
@@ -71,7 +71,7 @@ env_filter = "2.0.0"
 tokio = { version = "1.43.0", features = ["sync", "time"] }
 enigo = "0.6.1"
 rodio = "=0.22.2"
-reqwest = { version = "0.12", features = ["json", "stream", "multipart", "gzip", "brotli", "deflate"] }
+reqwest = { version = "0.13", features = ["json", "form", "query", "stream", "multipart", "gzip", "brotli", "deflate"] }
 base64 = "0.22"
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
