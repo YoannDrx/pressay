@@ -89,27 +89,156 @@ pub fn detect_output_language(text: &str, supported_languages: &[String]) -> Opt
 /// in the language the user chose, while a miss pastes the wrong language.
 const LANGUAGE_GUARD_MIN_CONFIDENCE: f64 = 0.5;
 
-/// English function words that French never uses as words. Shared spellings
-/// ("a", "on", "me", "ok", "super", "message"…) are left out on purpose.
+/// A language switch is reported when clauses read as English hold at least
+/// this share (1/N) of the dictation's words: Parakeet V3 sometimes switches
+/// to English halfway through a French sentence and keeps going.
+const ENGLISH_CLAUSE_SHARE_DENOMINATOR: usize = 3;
+
+/// Shortest clause judged by statistical detection alone: below this, whatlang
+/// is guessing.
+const CLAUSE_MIN_WORDS_FOR_DETECTION: usize = 4;
+
+/// English words that French never uses as words. Shared spellings ("a", "an",
+/// "on", "or", "me", "ok", "super", "message", "but", "call"…) are left out on
+/// purpose: French uses them too.
 const ENGLISH_ONLY_WORDS: &[&str] = &[
-    "i", "you", "we", "they", "he", "she", "it", "its", "it's", "i'm", "the", "an", "of", "to",
-    "so", "much", "and", "or", "not", "is", "are", "was", "were", "be", "been", "okay", "off",
-    "my", "your", "our", "their", "what", "this", "that", "these", "those", "with", "for", "can",
-    "could", "will", "would", "should", "have", "has", "had", "do", "does", "did", "don't",
-    "later", "thank", "thanks", "please", "yes", "see", "there", "here", "one", "just", "very",
-    "from", "about", "if", "when", "how", "why", "who", "all", "get", "got", "send", "call",
-    "back", "tomorrow", "today", "good", "night", "morning", "kiss", "by",
+    "i",
+    "you",
+    "we",
+    "they",
+    "he",
+    "she",
+    "it",
+    "its",
+    "it's",
+    "i'm",
+    "i've",
+    "i'll",
+    "i'd",
+    "you're",
+    "you've",
+    "we're",
+    "they're",
+    "isn't",
+    "aren't",
+    "wasn't",
+    "doesn't",
+    "didn't",
+    "don't",
+    "can't",
+    "won't",
+    "there's",
+    "the",
+    "of",
+    "to",
+    "in",
+    "at",
+    "so",
+    "much",
+    "and",
+    "not",
+    "is",
+    "are",
+    "was",
+    "were",
+    "be",
+    "been",
+    "being",
+    "okay",
+    "off",
+    "out",
+    "into",
+    "my",
+    "your",
+    "our",
+    "their",
+    "his",
+    "him",
+    "them",
+    "what",
+    "which",
+    "this",
+    "that",
+    "these",
+    "those",
+    "with",
+    "for",
+    "can",
+    "could",
+    "will",
+    "would",
+    "should",
+    "have",
+    "has",
+    "had",
+    "do",
+    "does",
+    "did",
+    "later",
+    "thank",
+    "thanks",
+    "please",
+    "yes",
+    "see",
+    "there",
+    "where",
+    "here",
+    "one",
+    "just",
+    "very",
+    "really",
+    "also",
+    "than",
+    "then",
+    "from",
+    "about",
+    "if",
+    "when",
+    "how",
+    "why",
+    "who",
+    "all",
+    "some",
+    "something",
+    "sometimes",
+    "anything",
+    "nothing",
+    "everything",
+    "get",
+    "got",
+    "going",
+    "make",
+    "made",
+    "know",
+    "think",
+    "want",
+    "need",
+    "until",
+    "because",
+    "example",
+    "send",
+    "back",
+    "tomorrow",
+    "today",
+    "good",
+    "night",
+    "morning",
+    "kiss",
+    "by",
 ];
 
 /// French function words, a few greetings, and elided forms (`c'`, `j'`…).
 const FRENCH_WORDS: &[&str] = &[
     "je", "j", "tu", "il", "elle", "nous", "vous", "ils", "elles", "le", "la", "les", "l", "un",
-    "une", "des", "du", "de", "d", "et", "est", "c", "ce", "ces", "ça", "qui", "que", "qu", "pas",
-    "ne", "n", "oui", "non", "merci", "au", "aux", "pour", "avec", "sur", "dans", "mais", "ou",
-    "où", "très", "bien", "bonne", "bon", "bonjour", "bonsoir", "salut", "demain", "accord",
-    "alors", "voilà", "te", "t", "moi", "toi", "mon", "ma", "mes", "ton", "ta", "tes", "son", "sa",
-    "ses", "se", "s", "y", "en", "tout", "toute", "tous", "rien", "plus", "peux", "veux", "fait",
-    "faire", "suis", "es", "sont", "ai", "as", "avons",
+    "une", "des", "du", "de", "d", "et", "est", "c", "ce", "cet", "cette", "ces", "ça", "qui",
+    "que", "qu", "quoi", "pas", "ne", "n", "oui", "non", "merci", "au", "aux", "pour", "avec",
+    "sur", "sous", "dans", "chez", "sans", "vers", "entre", "mais", "ou", "où", "donc", "comme",
+    "quand", "comment", "pourquoi", "combien", "parce", "aussi", "encore", "puis", "si", "très",
+    "bien", "bonne", "bon", "bonjour", "bonsoir", "salut", "demain", "accord", "alors", "voilà",
+    "te", "t", "moi", "toi", "lui", "eux", "mon", "ma", "mes", "ton", "ta", "tes", "son", "sa",
+    "ses", "notre", "votre", "nos", "vos", "leur", "leurs", "se", "s", "y", "en", "tout", "toute",
+    "tous", "rien", "plus", "peux", "peut", "veux", "faut", "fait", "faire", "fais", "vais", "va",
+    "voir", "dit", "fois", "suis", "es", "sont", "ai", "as", "avons",
 ];
 
 /// Counts English-only and French words in `text`. A word written with a
@@ -118,11 +247,7 @@ fn english_and_french_hits(text: &str) -> (usize, usize) {
     let mut english = 0;
     let mut french = 0;
     let lowered = text.to_lowercase();
-    for raw in lowered.split(|c: char| !(c.is_alphabetic() || c == '\'' || c == '’')) {
-        let word = raw.trim_matches(|c| c == '\'' || c == '’');
-        if word.is_empty() {
-            continue;
-        }
+    for word in words(&lowered) {
         if ENGLISH_ONLY_WORDS.contains(&word) {
             english += 1;
             continue;
@@ -145,39 +270,101 @@ fn english_and_french_hits(text: &str) -> (usize, usize) {
     (english, french)
 }
 
-/// Whether `text` reads as English when the user dictates in `expected`.
-///
-/// Parakeet V3 ignores language hints and detects the language per utterance;
-/// on short clips it sometimes answers in English ("Okay, so much." for
-/// "Ok, ça marche."). For French, English-only function words outnumbering
-/// French ones decide, which works on two- or three-word phrases where
-/// statistical detection cannot. For every language, a whatlang detection
-/// limited to the expected language and English also decides.
-/// Returns `false` for English, unmappable or empty expectations, and for text
-/// with no letters.
-pub fn reads_as_english_instead_of(text: &str, expected: &str) -> bool {
-    let Some(expected_lang) = whatlang_lang_for_model_code(expected) else {
-        return false;
-    };
-    if expected_lang == Lang::Eng || !text.chars().any(char::is_alphabetic) {
-        return false;
-    }
-    if expected_lang == Lang::Fra {
-        let (english, french) = english_and_french_hits(text);
-        if english > french {
+/// Words of `text`: runs of letters, apostrophes kept inside ("c'est").
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !(c.is_alphabetic() || c == '\'' || c == '’'))
+        .map(|raw| raw.trim_matches(|c| c == '\'' || c == '’'))
+        .filter(|word| !word.is_empty())
+}
+
+/// What the language guard measured in one dictation. Counts only, never
+/// text, so it can be logged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LanguageSwitchEvidence {
+    /// Words in the dictation.
+    pub words: usize,
+    /// English-only words (French expectations only, otherwise 0).
+    pub english_words: usize,
+    /// French words (French expectations only, otherwise 0).
+    pub expected_words: usize,
+    /// Words in clauses that read as English.
+    pub english_clause_words: usize,
+    /// Whether the dictation, or a large part of it, came out in English.
+    pub switched: bool,
+}
+
+/// Whether a clause of a dictation in `expected` reads as English.
+fn clause_reads_as_english(clause: &str, expected: Lang, detector: &Detector) -> bool {
+    if expected == Lang::Fra {
+        // Word evidence first: "I've made a screenshot" has no French word.
+        let (english, french) = english_and_french_hits(clause);
+        if english > french && english >= 2 {
             return true;
         }
-        if french > 0 {
+        if french > 0 || english > 0 {
             return false;
         }
     }
-    let detector = Detector::with_allowlist(vec![expected_lang, Lang::Eng]);
-    match detector.detect(text) {
-        Some(info) => {
+    words(clause).count() >= CLAUSE_MIN_WORDS_FOR_DETECTION
+        && detector.detect(clause).is_some_and(|info| {
             info.lang() == Lang::Eng && info.confidence() >= LANGUAGE_GUARD_MIN_CONFIDENCE
-        }
-        None => false,
+        })
+}
+
+/// Measures how much of `text` came out in English when the user dictates in
+/// `expected`. `None` for English, unmappable or empty expectations, and for
+/// text with no letters.
+///
+/// Parakeet V3 ignores language hints and picks the language itself. It
+/// sometimes answers wholly in English ("Okay, so much." for "Ok, ça
+/// marche."), and sometimes switches halfway ("Pour envoyer le rapport,
+/// j'aimerais que le bouton soit visible, until I've finished my review, you
+/// know."). A switch is reported when:
+/// - for French, English-only words outnumber French ones, which works on two-
+///   or three-word phrases where statistical detection cannot;
+/// - clauses reading as English hold a third of the words or more;
+/// - a whatlang detection limited to the expected language and English says
+///   English (used for French only when no French word was found).
+pub fn language_switch_evidence(text: &str, expected: &str) -> Option<LanguageSwitchEvidence> {
+    let expected_lang = whatlang_lang_for_model_code(expected)?;
+    if expected_lang == Lang::Eng || !text.chars().any(char::is_alphabetic) {
+        return None;
     }
+    let detector = Detector::with_allowlist(vec![expected_lang, Lang::Eng]);
+    let lowered = text.to_lowercase();
+    let total_words = words(&lowered).count();
+    let english_clause_words = text
+        .split(|c: char| ".,;:!?…\n".contains(c))
+        .filter(|clause| clause_reads_as_english(clause, expected_lang, &detector))
+        .map(|clause| words(clause).count())
+        .sum::<usize>();
+    let (english_words, expected_words) = if expected_lang == Lang::Fra {
+        english_and_french_hits(text)
+    } else {
+        (0, 0)
+    };
+
+    let mostly_english_words = expected_lang == Lang::Fra && english_words > expected_words;
+    let english_clauses = english_clause_words > 0
+        && english_clause_words * ENGLISH_CLAUSE_SHARE_DENOMINATOR >= total_words;
+    let detected_english = (expected_lang != Lang::Fra || expected_words == 0)
+        && detector.detect(text).is_some_and(|info| {
+            info.lang() == Lang::Eng && info.confidence() >= LANGUAGE_GUARD_MIN_CONFIDENCE
+        });
+
+    Some(LanguageSwitchEvidence {
+        words: total_words,
+        english_words,
+        expected_words,
+        english_clause_words,
+        switched: mostly_english_words || english_clauses || detected_english,
+    })
+}
+
+/// Whether `text`, or a large part of it, reads as English when the user
+/// dictates in `expected`. See [`language_switch_evidence`].
+pub fn reads_as_english_instead_of(text: &str, expected: &str) -> bool {
+    language_switch_evidence(text, expected).is_some_and(|evidence| evidence.switched)
 }
 
 #[cfg(test)]
@@ -299,6 +486,50 @@ mod tests {
         ] {
             assert!(!reads_as_english_instead_of(text, "fr"), "{text}");
         }
+    }
+
+    #[test]
+    fn a_switch_to_english_halfway_through_is_caught() {
+        // Shapes of real Parakeet V3 outputs for French dictations: French at
+        // first, then English for the rest of the utterance.
+        for text in [
+            "Pour envoyer le rapport, j'aimerais bien que le bouton soit visible in the corner of the page, until I've finished my review, I've made a screenshot, you know.",
+            "Parfois c'est très utile that the coach is in vacancy, for example the sessions where he has planned his week, you know. Don't know that.",
+            "J'ai appelé le service client. I did that it wanted the case, and that there was one box at the counter.",
+            "Je voulais te dire que la réunion est décalée, because the client is not available until Thursday and we need more time.",
+        ] {
+            let evidence = language_switch_evidence(text, "fr").unwrap();
+            assert!(evidence.switched, "{evidence:?} {text}");
+        }
+    }
+
+    #[test]
+    fn french_with_anglicisms_or_a_short_quote_is_left_alone() {
+        for text in [
+            "Est-ce que tu peux merger la PR quand la CI est verte ?",
+            "Je vais checker le build et je te fais un retour, c'est ok pour moi.",
+            "Pour la landing, j'aimerais quelque chose de très immersif avec beaucoup d'animation au scroll et de la 3D.",
+            "On fait un point sur le reporting demain matin, see you.",
+            "Le déploiement sur Vercel a échoué, tu peux relancer le workflow s'il te plaît ?",
+            "Je reviens dans un an, or je ne sais pas encore où je serai.",
+            "Il m'a dit thank you et il est parti, donc je pense que c'est réglé pour cette fois.",
+            "Bonjour Thomas, je reviens vers toi concernant le devis que tu m'as envoyé la semaine dernière, est-ce qu'on peut en parler demain matin ?",
+        ] {
+            let evidence = language_switch_evidence(text, "fr").unwrap();
+            assert!(!evidence.switched, "{evidence:?} {text}");
+        }
+    }
+
+    #[test]
+    fn english_clauses_are_caught_in_other_languages() {
+        assert!(reads_as_english_instead_of(
+            "Ich wollte dir sagen, dass das Treffen verschoben ist, because the client is not available until Thursday and we need more time to prepare.",
+            "de"
+        ));
+        assert!(!reads_as_english_instead_of(
+            "Ich wollte dir sagen, dass das Treffen verschoben ist, weil der Kunde erst am Donnerstag Zeit hat.",
+            "de"
+        ));
     }
 
     #[test]

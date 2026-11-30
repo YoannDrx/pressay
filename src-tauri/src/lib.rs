@@ -84,6 +84,12 @@ pub static FILE_LOG_LEVEL: AtomicU8 = AtomicU8::new(log::LevelFilter::Info as u8
 /// and whenever debug mode is toggled (see `shortcut::change_debug_mode_setting`).
 pub static WEBVIEW_LOG_STREAMING: AtomicBool = AtomicBool::new(false);
 
+/// Keychain debug lines: several per secret read, enough at the Debug level
+/// to push every dictation out of the log file within minutes.
+fn is_noisy_file_log(metadata: &log::Metadata) -> bool {
+    metadata.target().starts_with("keyring") && metadata.level() > log::Level::Info
+}
+
 fn level_filter_from_u8(value: u8) -> log::LevelFilter {
     match value {
         0 => log::LevelFilter::Off,
@@ -865,7 +871,9 @@ pub fn run(cli_args: CliArgs) {
             LogBuilder::new()
                 .level(log::LevelFilter::Trace) // Set to most verbose level globally
                 .max_file_size(500_000)
-                .rotation_strategy(RotationStrategy::KeepOne)
+                // Several files, so a diagnosis can still read the morning's
+                // dictations in the afternoon.
+                .rotation_strategy(RotationStrategy::KeepSome(4))
                 .clear_targets()
                 .targets([
                     // Console output respects RUST_LOG environment variable. In
@@ -895,6 +903,7 @@ pub fn run(cli_args: CliArgs) {
                     .filter(|metadata| {
                         let file_level = FILE_LOG_LEVEL.load(Ordering::Relaxed);
                         metadata.level() <= level_filter_from_u8(file_level)
+                            && !is_noisy_file_log(metadata)
                     }),
                     // Stream logs to the webview (via the `log://log` event) so the
                     // debug panel's live log viewer can show them in real time. Only
