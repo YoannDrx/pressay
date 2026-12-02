@@ -72,9 +72,12 @@ pub enum ExternalPage {
 }
 
 const SITE_ORIGIN: &str = "https://press-say.app";
+pub(crate) const ACCOUNT_ORIGIN: &str = if cfg!(pressay_staging) {
+    "https://staging.press-say.app"
+} else {
+    SITE_ORIGIN
+};
 const APP_STORE_SUBSCRIPTIONS_URL: &str = "https://apps.apple.com/account/subscriptions";
-#[cfg(feature = "direct")]
-const DIRECT_BILLING_URL: &str = "https://press-say.app/account/billing";
 
 /// The web legal and support routes exist only in French and English, the
 /// two reviewed app languages.
@@ -96,7 +99,7 @@ pub fn external_page_url(page: ExternalPage, app_language: &str) -> Result<Strin
 
 #[cfg(feature = "direct")]
 fn manage_subscription_url() -> Result<String, String> {
-    Ok(DIRECT_BILLING_URL.to_string())
+    Ok(format!("{ACCOUNT_ORIGIN}/account/billing"))
 }
 
 #[cfg(not(feature = "direct"))]
@@ -120,8 +123,12 @@ fn manage_subscription_url() -> Result<String, String> {
 /// binary cannot contain a link to an external purchase (App Review 3.1.1).
 #[cfg(feature = "stripe-purchases")]
 fn direct_checkout_url(locale: &str) -> Result<String, String> {
-    let pricing = format!("/{locale}/{DIRECT_PRICING_PATH}");
-    let mut url = url::Url::parse(&format!("{SITE_ORIGIN}/sign-in"))
+    let pricing = if cfg!(pressay_staging) {
+        "/account/billing".to_string()
+    } else {
+        format!("/{locale}/{DIRECT_PRICING_PATH}")
+    };
+    let mut url = url::Url::parse(&format!("{ACCOUNT_ORIGIN}/sign-in"))
         .map_err(|_| "direct_checkout_unavailable".to_string())?;
     url.query_pairs_mut()
         .append_pair("locale", locale)
@@ -188,7 +195,7 @@ mod tests {
     fn purchase_links_follow_the_channel() {
         let manage = external_page_url(ExternalPage::ManageSubscription, "en").unwrap();
         if cfg!(feature = "direct") {
-            assert_eq!(manage, "https://press-say.app/account/billing");
+            assert_eq!(manage, format!("{ACCOUNT_ORIGIN}/account/billing"));
         } else {
             assert_eq!(manage, "https://apps.apple.com/account/subscriptions");
         }
@@ -203,7 +210,7 @@ mod tests {
         let checkout = external_page_url(ExternalPage::DirectCheckout, "fr-FR");
         if cfg!(feature = "stripe-purchases") {
             let url = url::Url::parse(&checkout.unwrap()).unwrap();
-            assert_eq!(url.origin().ascii_serialization(), "https://press-say.app");
+            assert_eq!(url.origin().ascii_serialization(), ACCOUNT_ORIGIN);
             assert_eq!(url.path(), "/sign-in");
             let query: Vec<(String, String)> = url.query_pairs().into_owned().collect();
             assert_eq!(
@@ -212,7 +219,12 @@ mod tests {
                     ("locale".to_string(), "fr".to_string()),
                     (
                         "redirect_url".to_string(),
-                        "/fr/pricing?source=pressay-desktop".to_string()
+                        if cfg!(pressay_staging) {
+                            "/account/billing"
+                        } else {
+                            "/fr/pricing?source=pressay-desktop"
+                        }
+                        .to_string()
                     ),
                 ]
             );

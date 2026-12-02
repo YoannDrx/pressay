@@ -1781,8 +1781,8 @@ fn refresh_api_key_statuses(settings: &mut AppSettings) -> bool {
         }
 
         if matches!(
-            crate::secrets::get_provider_api_key(&provider.id),
-            Ok(Some(_))
+            crate::secrets::provider_api_key_exists(&provider.id),
+            Ok(true)
         ) {
             settings
                 .post_process_api_keys_configured

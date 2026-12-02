@@ -1,3 +1,5 @@
+import i18next from "i18next";
+
 /**
  * Keyboard utility functions for handling keyboard events
  */
@@ -188,6 +190,21 @@ const formatKeyPart = (part: string, osType: OSType): string => {
   const trimmed = part.trim();
   if (!trimmed) return "";
 
+  // HandyKeys records ShiftLeft / ShiftRight. Older bindings can use aliases.
+  const shift = trimmed.toLowerCase();
+  if (["shiftleft", "shift_left", "lshift"].includes(shift)) {
+    return (
+      i18next.t("keyboardShortcut.leftShift", { defaultValue: "Left Shift" }) ||
+      "Left Shift"
+    );
+  }
+  if (["shiftright", "shift_right", "rshift"].includes(shift)) {
+    return (
+      i18next.t("keyboardShortcut.rightShift", {
+        defaultValue: "Right Shift",
+      }) || "Right Shift"
+    );
+  }
   const withoutSide = trimmed.replace(/_(left|right)$/, "");
   if (osType === "macos" && MAC_KEY_SYMBOLS[withoutSide]) {
     return MAC_KEY_SYMBOLS[withoutSide];

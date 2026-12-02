@@ -4,6 +4,12 @@ use std::path::PathBuf;
 #[derive(Parser, Debug, Clone, Default)]
 #[command(name = "pressay", about = "Pressay - local-first dictation")]
 pub struct CliArgs {
+    /// On Windows the OS launches the executable with a URL as a positional
+    /// argument. The deep-link plugin consumes it from argv. Keep its contents
+    /// out of the managed CLI state because OAuth URLs can contain credentials.
+    #[arg(hide = true, value_name = "PRESSAY_URL", value_parser = accept_protocol_launch)]
+    pub protocol_launch: Option<()>,
+
     /// Start with the main window hidden
     #[arg(long)]
     pub start_hidden: bool,
@@ -67,9 +73,22 @@ pub struct CliArgs {
     pub json: bool,
 }
 
+fn accept_protocol_launch(value: &str) -> Result<(), String> {
+    match url::Url::parse(value) {
+        Ok(url) if url.scheme() == "pressay" => Ok(()),
+        _ => Err("expected a Pressay URL".into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protocol_launch_reaches_the_deep_link_plugin() {
+        assert!(CliArgs::try_parse_from(["pressay", "pressay://guide/translate"]).is_ok());
+        assert!(CliArgs::try_parse_from(["pressay", "https://example.test/"]).is_err());
+    }
 
     #[test]
     fn file_language_override_requires_a_file() {

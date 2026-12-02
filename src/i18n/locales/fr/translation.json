@@ -1,4 +1,20 @@
 {
+  "keyboardShortcut": {
+    "leftShift": "Maj gauche",
+    "rightShift": "Maj droite"
+  },
+  "translationGuide": {
+    "title": "Essayer ma première traduction",
+    "model": "Dans Modèles, installe Whisper Small ou Whisper Large v3 pour traduire vers l’anglais sur cet appareil. Tu peux conserver ton modèle habituel pour la dictée.",
+    "shortcut": "Dans Voix et raccourcis, associe un raccourci à « Dicter et traduire » et choisis l’anglais comme langue cible.",
+    "hold": "Clique dans le champ ci-dessous. Maintiens {{keys}}, dis « Je serai là demain matin », puis relâche pour afficher la traduction.",
+    "try": "Clique dans le champ ci-dessous. Appuie sur {{keys}}, dis « Je serai là demain matin », puis appuie à nouveau pour afficher la traduction.",
+    "settings": "Ouvrir Voix et raccourcis",
+    "models": "Ouvrir les modèles",
+    "source": "Dans Voix et raccourcis, règle la langue parlée sur Français ou Détection automatique pour cet essai.",
+    "result": "Ta traduction en anglais",
+    "dismiss": "Fermer le guide"
+  },
   "cloud": {
     "eyebrow": "COMPTE ET DROITS",
     "title": "Pressay Cloud",

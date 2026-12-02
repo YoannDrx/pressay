@@ -31,9 +31,13 @@ const STAGING_ENTITLEMENT_PUBLIC_KEY: &str = "gj3woVSEMEiNemiZKdA28oEvMrLL9iQPbi
 const PRODUCTION_ENTITLEMENT_KEY_ID: &str = "pressay-entitlement-production-2026-01";
 const PRODUCTION_ENTITLEMENT_PUBLIC_KEY: &str = "Xm5Rqwpjhv85nc7Y_Lrf3S7M40iCozJCrFh1UCXeoF0";
 const DEFAULT_ENTITLEMENT_ISSUER: &str = "https://api.press-say.app";
-const OAUTH_ISSUER: &str = "https://press-say.app";
+use crate::distribution::ACCOUNT_ORIGIN as OAUTH_ISSUER;
 const OAUTH_CLIENT_ID: &str = "w9ckUgrcFp7H7wNV";
-const OAUTH_RESOURCE: &str = "https://api.press-say.app";
+const OAUTH_RESOURCE: &str = if cfg!(pressay_staging) {
+    "https://api-staging.press-say.app"
+} else {
+    "https://api.press-say.app"
+};
 const OAUTH_REDIRECT_URI: &str = "pressay://oauth/callback";
 const OAUTH_SCOPE: &str = "openid profile email offline_access";
 
@@ -836,7 +840,10 @@ fn legacy_bearer() -> Result<String, CloudFailure> {
 }
 
 fn validate_oauth_endpoint(url: &Url) -> Result<(), CloudFailure> {
-    if url.scheme() == "https" && url.host_str() == Some("press-say.app") {
+    if url.origin().ascii_serialization() == OAUTH_ISSUER
+        && url.username().is_empty()
+        && url.password().is_none()
+    {
         Ok(())
     } else {
         Err(CloudFailure::new("cloud_oauth_endpoint_invalid"))
@@ -2273,7 +2280,7 @@ mod tests {
     const TEST_VERIFIER: &str = "synthetic-pkce-verifier-0123456789-abcdefghijklmnop";
 
     fn authorize_endpoint() -> Url {
-        Url::parse("https://press-say.app/api/auth/oauth2/authorize").unwrap()
+        Url::parse(&format!("{OAUTH_ISSUER}/api/auth/oauth2/authorize")).unwrap()
     }
 
     fn query(url: &str) -> std::collections::HashMap<String, String> {
@@ -2303,7 +2310,7 @@ mod tests {
         ] {
             let url = authorization_url(authorize_endpoint(), provider, TEST_STATE, TEST_VERIFIER)
                 .unwrap();
-            assert!(url.starts_with("https://press-say.app/api/auth/oauth2/authorize?"));
+            assert!(url.starts_with(&format!("{OAUTH_ISSUER}/api/auth/oauth2/authorize?")));
             let query = query(&url);
             assert_eq!(query["response_type"], "code");
             assert_eq!(query["client_id"], OAUTH_CLIENT_ID);

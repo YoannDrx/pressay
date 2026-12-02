@@ -526,6 +526,9 @@ async triggerUpdateCheck() : Promise<Result<null, string>> {
     else return { status: "error", error: e  as any };
 }
 },
+async takeTranslationGuideRequest() : Promise<boolean> {
+    return await TAURI_INVOKE("take_translation_guide_request");
+},
 async showMainWindowCommand() : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("show_main_window_command") };

@@ -1,7 +1,15 @@
-const BYOK_SERVICE: &str = "app.pressay.desktop.byok";
+const BYOK_SERVICE: &str = if cfg!(pressay_staging) {
+    "app.pressay.staging.byok"
+} else {
+    "app.pressay.desktop.byok"
+};
 const HISTORY_SERVICE: &str = "app.pressay.desktop.history";
 const HISTORY_MASTER_KEY_ACCOUNT: &str = "master-key-v1";
-const CLOUD_SERVICE: &str = "app.pressay.desktop.cloud";
+const CLOUD_SERVICE: &str = if cfg!(pressay_staging) {
+    "app.pressay.staging.cloud"
+} else {
+    "app.pressay.desktop.cloud"
+};
 const CLOUD_BEARER_ACCOUNT: &str = "bearer-token-v1";
 const CLOUD_OAUTH_TOKEN_SET_ACCOUNT: &str = "oauth-token-set-v1";
 #[cfg(any(target_os = "macos", windows))]
@@ -302,6 +310,28 @@ mod platform {
         Entry::new(service, account).map_err(|_| format!("Unable to access {SECURE_STORE}"))
     }
 
+    /// Discover a saved provider during startup without requesting its secret.
+    #[cfg(target_os = "macos")]
+    pub fn provider_api_key_exists(provider_id: &str) -> Result<bool, String> {
+        validate_provider_id(provider_id)?;
+        initialize_store()?;
+        // The two native stores name the account attribute differently.
+        let account_field = if std::env::var_os("APP_SANDBOX_CONTAINER_ID").is_some() {
+            "account"
+        } else {
+            "user"
+        };
+        let query = std::collections::HashMap::from([
+            ("service", BYOK_SERVICE),
+            (account_field, provider_id),
+        ]);
+        match Entry::search(&query) {
+            Ok(items) => Ok(!items.is_empty()),
+            Err(Error::NoEntry) => Ok(false),
+            Err(_) => Err("Unable to check the macOS Keychain".to_string()),
+        }
+    }
+
     pub fn get_provider_api_key(provider_id: &str) -> Result<Option<String>, String> {
         validate_provider_id(provider_id)?;
         match entry(BYOK_SERVICE, provider_id)?.get_password() {
@@ -330,7 +360,7 @@ mod platform {
     /// services. The legacy credential is intentionally retained so an older
     /// installed build keeps working and the migration remains reversible.
     pub fn migrate_legacy_openai_api_key() -> Result<bool, String> {
-        if get_provider_api_key("openai")?.is_some() {
+        if cfg!(pressay_staging) || get_provider_api_key("openai")?.is_some() {
             return Ok(false);
         }
         for service in ["fr.yodev.pressay", "fr.yodev.whisper", "com.hyrak.whisper"] {
@@ -353,6 +383,9 @@ mod platform {
     /// Copies the former native app OAuth token set into the current service.
     /// The source entry is retained so downgrading remains possible.
     pub fn migrate_legacy_cloud_oauth_token_set() -> Result<bool, String> {
+        if cfg!(pressay_staging) {
+            return Ok(false);
+        }
         match entry(CLOUD_SERVICE, CLOUD_OAUTH_MIGRATION_DISABLED_ACCOUNT)?.get_password() {
             Ok(_) => return Ok(false),
             Err(Error::NoEntry) => {}
@@ -738,6 +771,14 @@ pub use platform::{
     set_cloud_oauth_token_set, set_cloud_sync_account_key, set_cloud_sync_device_key,
     set_history_master_key, set_pending_cloud_oauth, set_provider_api_key,
 };
+
+#[cfg(target_os = "macos")]
+pub use platform::provider_api_key_exists;
+
+#[cfg(not(target_os = "macos"))]
+pub fn provider_api_key_exists(provider_id: &str) -> Result<bool, String> {
+    get_provider_api_key(provider_id).map(|key| key.is_some())
+}
 
 pub fn get_or_create_history_master_key() -> Result<[u8; 32], String> {
     if let Some(key) = get_history_master_key()? {
