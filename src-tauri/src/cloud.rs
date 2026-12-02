@@ -31,11 +31,7 @@ const STAGING_ENTITLEMENT_PUBLIC_KEY: &str = "gj3woVSEMEiNemiZKdA28oEvMrLL9iQPbi
 const PRODUCTION_ENTITLEMENT_KEY_ID: &str = "pressay-entitlement-production-2026-01";
 const PRODUCTION_ENTITLEMENT_PUBLIC_KEY: &str = "Xm5Rqwpjhv85nc7Y_Lrf3S7M40iCozJCrFh1UCXeoF0";
 const DEFAULT_ENTITLEMENT_ISSUER: &str = "https://api.press-say.app";
-const OAUTH_ISSUER: &str = if cfg!(pressay_staging) {
-    "https://staging.press-say.app"
-} else {
-    "https://press-say.app"
-};
+use crate::distribution::ACCOUNT_ORIGIN as OAUTH_ISSUER;
 const OAUTH_CLIENT_ID: &str = "w9ckUgrcFp7H7wNV";
 const OAUTH_RESOURCE: &str = if cfg!(pressay_staging) {
     "https://api-staging.press-say.app"
