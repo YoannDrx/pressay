@@ -1,3 +1,4 @@
+import { TranslationGuide } from "./components/onboarding/TranslationGuide";
 import {
   useCallback,
   useEffect,
@@ -48,6 +49,7 @@ function App() {
   // Track if this is a returning user who just needs to grant permissions
   // (vs a new user who needs full onboarding including model selection)
   const [isReturningUser, setIsReturningUser] = useState(false);
+  const [showTranslationGuide, setShowTranslationGuide] = useState(false);
   const [currentSection, setCurrentSection] = useState<SidebarSection>("home");
   const { settings, updateSetting } = useSettings();
   const direction = getLanguageDirection(i18n.language);
@@ -81,6 +83,24 @@ function App() {
 
   useEffect(() => {
     checkOnboardingStatus();
+  }, []);
+
+  useEffect(() => {
+    let mounted = true;
+    const consume = async () => {
+      if (!mounted) return;
+      if (await commands.takeTranslationGuideRequest())
+        setShowTranslationGuide(true);
+    };
+    const listener = listen("translation-guide-requested", consume);
+    void listener.then(() => consume()).catch(console.warn);
+    const open = () => setShowTranslationGuide(true);
+    window.addEventListener("pressay:show-translation-guide", open);
+    return () => {
+      mounted = false;
+      window.removeEventListener("pressay:show-translation-guide", open);
+      void listener.then((dispose) => dispose()).catch(console.warn);
+    };
   }, []);
 
   useEffect(() => {
@@ -521,6 +541,11 @@ function App() {
                   onPermissionGranted={initializeNativeInput}
                 />
                 <SecureInputWarning />
+                {showTranslationGuide && (
+                  <TranslationGuide
+                    onDismiss={() => setShowTranslationGuide(false)}
+                  />
+                )}
                 {renderSettingsContent(currentSection)}
               </div>
             </div>

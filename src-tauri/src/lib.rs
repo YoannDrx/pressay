@@ -393,6 +393,28 @@ fn trigger_update_check(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+// Keep a cold-launch request until the main webview has installed its listener.
+#[derive(Default)]
+struct TranslationGuideRequest(std::sync::atomic::AtomicBool);
+
+#[tauri::command]
+#[specta::specta]
+fn take_translation_guide_request(state: tauri::State<'_, TranslationGuideRequest>) -> bool {
+    state.0.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
+
+fn handle_app_link(app: AppHandle, url: url::Url) {
+    if url.as_str() == "pressay://guide/translate" {
+        if let Some(request) = app.try_state::<TranslationGuideRequest>() {
+            request.0.store(true, std::sync::atomic::Ordering::Release);
+            show_main_window(&app);
+            let _ = app.emit_to("main", "translation-guide-requested", ());
+        }
+    } else {
+        cloud::handle_deep_link(app, url);
+    }
+}
+
 #[tauri::command]
 #[specta::specta]
 fn show_main_window_command(app: AppHandle) -> Result<(), String> {
@@ -708,6 +730,7 @@ pub fn run(cli_args: CliArgs) {
             secure_input::get_secure_input_status,
             secure_input::run_keyboard_diagnostic,
             trigger_update_check,
+            take_translation_guide_request,
             show_main_window_command,
             commands::cancel_operation,
             commands::complete_onboarding,
@@ -849,7 +872,7 @@ pub fn run(cli_args: CliArgs) {
 
             if !deep_links.is_empty() {
                 for url in deep_links {
-                    cloud::handle_deep_link(app.clone(), url);
+                    handle_app_link(app.clone(), url);
                 }
                 show_main_window(app);
             } else if args.iter().any(|a| a == "--toggle-transcription") {
@@ -1031,6 +1054,7 @@ pub fn run(cli_args: CliArgs) {
             WEBVIEW_LOG_STREAMING.store(settings.debug_mode, Ordering::Relaxed);
             let app_handle = app.handle().clone();
             app.manage(TranscriptionCoordinator::new(app_handle.clone()));
+            app.manage(TranslationGuideRequest::default());
             app.manage(productivity::ProductivityRuntime::default());
             app.manage(cloud::CloudAuthRuntime::default());
             app.manage(cloud_transcription::CloudTranscriptionRuntime::default());
@@ -1040,12 +1064,12 @@ pub fn run(cli_args: CliArgs) {
             let deep_link_handle = app_handle.clone();
             app.deep_link().on_open_url(move |event| {
                 for url in event.urls() {
-                    cloud::handle_deep_link(deep_link_handle.clone(), url);
+                    handle_app_link(deep_link_handle.clone(), url);
                 }
             });
             if let Ok(Some(urls)) = app.deep_link().get_current() {
                 for url in urls {
-                    cloud::handle_deep_link(app_handle.clone(), url);
+                    handle_app_link(app_handle.clone(), url);
                 }
             }
 

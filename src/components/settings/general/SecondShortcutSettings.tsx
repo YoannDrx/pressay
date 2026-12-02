@@ -71,6 +71,15 @@ export const SecondShortcutSettings: React.FC = () => {
 
   return (
     <>
+      <button
+        type="button"
+        className="signal-button is-secondary px-3 py-1.5"
+        onClick={() =>
+          window.dispatchEvent(new Event("pressay:show-translation-guide"))
+        }
+      >
+        {t("translationGuide.title")}
+      </button>
       <ShortcutInput
         shortcutId={SECOND_DICTATION_BINDING_ID}
         descriptionMode="tooltip"

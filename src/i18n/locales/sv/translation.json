@@ -1,4 +1,20 @@
 {
+  "keyboardShortcut": {
+    "leftShift": "Left Shift",
+    "rightShift": "Right Shift"
+  },
+  "translationGuide": {
+    "title": "Try your first translation",
+    "model": "Install Whisper Small or Whisper Large v3 under Models to translate speech into English on this device. You can keep your usual dictation model selected.",
+    "shortcut": "In Voice & shortcuts, assign a shortcut to Dictate and translate and choose English as the target language.",
+    "hold": "Click in the field below. Hold {{keys}}, say “Je serai là demain matin”, then release to see the translation.",
+    "try": "Click in the field below. Press {{keys}}, say “Je serai là demain matin”, then press the shortcut again to see the translation.",
+    "settings": "Open Voice & shortcuts",
+    "models": "Open Models",
+    "source": "In Voice & shortcuts, set the spoken language to French or Auto-detect for this exercise.",
+    "result": "Your English translation",
+    "dismiss": "Close guide"
+  },
   "cloud": {
     "title": "Pressay Cloud",
     "description": "Connect only for optional Cloud transformations, sync and Pro access.",

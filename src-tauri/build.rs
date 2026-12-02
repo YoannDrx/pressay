@@ -689,7 +689,8 @@ fn validate_release_environment() {
         panic!("Commercial builds require PRESSAY_BUILD_ENVIRONMENT from config/build-environments.json");
     }
     let override_url = std::env::var("PRESSAY_CLOUD_API_URL").ok();
-    if let Some(selected) = selected {
+    println!("cargo:rustc-check-cfg=cfg(pressay_staging)");
+    let resolved_url = if let Some(selected) = selected {
         let manifest: serde_json::Value =
             serde_json::from_str(include_str!("../config/build-environments.json"))
                 .expect("Invalid build environments");
@@ -719,8 +720,25 @@ fn validate_release_environment() {
                 "Production commercial builds require a stable source version"
             );
         }
-        println!("cargo:rustc-env=PRESSAY_RESOLVED_CLOUD_API_URL={url}");
-    } else if let Some(url) = override_url {
+        Some(url.to_owned())
+    } else {
+        override_url
+    };
+    let staging = match resolved_url.as_deref().map(|url| url.trim_end_matches('/')) {
+        Some("https://api-staging.press-say.app" | "https://pressay-cloud-staging.vercel.app") => {
+            true
+        }
+        None => {
+            !mas && std::env::var("CARGO_PKG_VERSION")
+                .unwrap_or_default()
+                .contains('-')
+        }
+        _ => false,
+    };
+    if staging {
+        println!("cargo:rustc-cfg=pressay_staging");
+    }
+    if let Some(url) = resolved_url {
         println!("cargo:rustc-env=PRESSAY_RESOLVED_CLOUD_API_URL={url}");
     }
 }

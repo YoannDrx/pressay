@@ -11,6 +11,16 @@ describe("keyboard shortcut formatting", () => {
     );
   });
 
+  test("distinguishes recorded and legacy Shift bindings from either-side Shift", () => {
+    for (const binding of ["ShiftLeft", "shift_left", "lshift"]) {
+      expect(formatKeyCombination(binding, "macos")).toBe("Left Shift");
+    }
+    for (const binding of ["ShiftRight", "shift_right", "rshift"]) {
+      expect(formatKeyCombination(binding, "macos")).toBe("Right Shift");
+    }
+    expect(formatKeyCombination("shift", "macos")).toBe("⇧");
+  });
+
   test("keeps explicit modifier sides on other platforms", () => {
     expect(formatKeyCombination("option_left+space", "windows")).toBe(
       "Left Option + Space",
